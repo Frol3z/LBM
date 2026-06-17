@@ -73,6 +73,41 @@ static inline Params parseSimulationParams(int argc, char* argv[]) {
     };
 }
 
+static inline void initializeGrid(
+    std::vector<Cell>& grid,
+    const float rho,
+    const Vec2<float> u,
+    const std::array<Vec2<float>, Q>& e,
+    const std::array<float, Q>& w
+) {
+    const float cx = g_params.gridX * 0.25f;
+    const float cy = g_params.gridY * 0.5f;
+    const float radius = g_params.gridY * 0.05f;
+
+    // Compute initial equilibrium state
+    std::array<float, Q> feq;
+    float u2 = u.x * u.x + u.y * u.y;
+    for(uint32_t i = 0; i < Q; i++) {
+        float eu = e[i].x * u.x + e[i].y * u.y;
+        feq[i] = w[i] * rho * (
+            1.0f
+            + 3.0f * eu
+            + 4.5f * eu * eu
+            - 1.5f * u2
+        );
+    }
+
+    // Initialize grid
+    for(uint32_t i = 0; i < g_params.gridX; i++) {
+        for(uint32_t j = 0; j < g_params.gridY; j++) {
+            float dx = i - cx;
+            float dy = j - cy;
+            bool wall = (dx*dx + dy*dy) < radius*radius;
+            grid[j * g_params.gridX + i] = { feq, wall };
+        }
+    }
+}
+
 static inline void saveSnapshot(
     const std::vector<Cell>& grid, 
     const std::array<Vec2<float>, Q>& e, 
@@ -80,8 +115,8 @@ static inline void saveSnapshot(
 
     // Compute velocity field
     std::vector<Vec2<float>> vel(g_params.gridX * g_params.gridY);
-    for(uint32_t j = 0; j < g_params.gridY; j++) {
-        for(uint32_t i = 0; i < g_params.gridX; i++) {
+    for(uint32_t i = 0; i < g_params.gridX; i++) {
+        for(uint32_t j = 0; j < g_params.gridY; j++) {
             const Cell& cell = grid[j * g_params.gridX + i];
 
             // Compute rho and u
@@ -102,8 +137,8 @@ static inline void saveSnapshot(
     // Compute vorticity
     std::vector<uint8_t> img(g_params.gridX * g_params.gridY * 3);
     const float vortScale = 0.05f; // tune experimentally
-    for(uint32_t j = 1; j < g_params.gridY - 1; j++) {
-        for(uint32_t i = 1; i < g_params.gridX - 1; i++) {
+    for(uint32_t i = 1; i < g_params.gridX - 1; i++) {
+        for(uint32_t j = 1; j < g_params.gridY - 1; j++) {
 
             int idx = (j * g_params.gridX + i) * 3;
 
@@ -213,50 +248,11 @@ int main(int argc, char* argv[]) {
     // TODO: nu should be passed through args (nu = 0.1 now)
     const float tau = 3.0f * 0.03f + 0.5f;
     const float omega = 1 / tau;
-    
-    // Compute initial equilibrium state
-    std::array<float, Q> feq;
-    float u2 = u.x * u.x + u.y * u.y;
-    for(uint32_t i = 0; i < Q; i++) {
-        float eu = e[i].x * u.x + e[i].y * u.y;
-        feq[i] = w[i] * rho * (
-            1.0f
-            + 3.0f * eu
-            + 4.5f * eu * eu
-            - 1.5f * u2
-        );
-    }
 
     // Create & initialize grid to the equilibrium state
-    // NOTE: no walls
     std::vector<Cell> grid(g_params.gridX * g_params.gridY);
     std::vector<Cell> next(g_params.gridX * g_params.gridY);
-    
-    const float cx = g_params.gridX * 0.25f;
-    const float cy = g_params.gridY * 0.5f;
-    const float radius = g_params.gridY * 0.05f;
-    for(uint32_t i = 0; i < g_params.gridX; i++) {
-        for(uint32_t j = 0; j < g_params.gridY; j++) {
-
-            float dx = i - cx;
-            float dy = j - cy;
-
-            bool wall = (dx*dx + dy*dy) < radius*radius;
-
-            grid[j * g_params.gridX + i] = {
-                feq,
-                wall
-            };
-        }
-    }
-
-    /* Uniform initialization (no walls)
-    for(uint32_t i = 0; i < g_params.gridX; i++) {
-        for(uint32_t j = 0; j < g_params.gridY; j++) {
-            grid[j * g_params.gridX + i] = {feq, false};
-        }
-    }
-    */
+    initializeGrid(grid, rho, u, e, w);
 
     // SIMULATIONS
     for(uint32_t t = 0; t < g_params.iterations; t++) {
