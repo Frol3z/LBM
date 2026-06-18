@@ -5,87 +5,17 @@
 #include <filesystem>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
+#include "external/stb_image_write.h"
 
-constexpr uint32_t Q = 9;
-
-template <typename T>
-struct Vec2
-{
-    T x;
-    T y;
-
-    // Vector scaling: Vec2<t> * scalar
-    template <typename S>
-    Vec2 operator*(S scalar) const
-    {
-        return {
-            static_cast<T>(x * scalar),
-            static_cast<T>(y * scalar)};
-    }
-
-    Vec2 &operator+=(const Vec2 &other)
-    {
-        x += other.x;
-        y += other.y;
-        return *this;
-    }
-
-    template <typename S>
-    Vec2 &operator/=(S scalar)
-    {
-        x /= scalar;
-        y /= scalar;
-        return *this;
-    }
-};
-
-// float * Vec2<T>
-template <typename S, typename T>
-Vec2<T> operator*(S scalar, const Vec2<T> &v)
-{
-    return v * scalar;
-}
-
-typedef struct Params
-{
-    uint32_t gridX;
-    uint32_t gridY;
-    uint32_t iterations;
-    uint32_t snapshotFreq;
-    uint32_t logFreq;
-} Params;
-
-typedef struct Cell
-{
-    std::array<float, Q> f;
-    bool isWall;
-} Cell;
-
-typedef struct MacroscopicState
-{
-    float rho;     // density
-    Vec2<float> u; // velocity
-} MacroscopicState;
+#include "lbm/lbm_types.hpp"
+#include "lbm/lbm_constants.hpp"
 
 // Functions declaration
 static inline Params parseSimulationParams(int argc, char *argv[]);
-static inline void initializeGrid(std::vector<Cell> &grid,
-    const float rho, const Vec2<float> u,
-    const std::array<Vec2<float>, Q> &e,
-    const std::array<float, Q> &w
-);
-static inline const MacroscopicState computeMacroscopicState(const Cell &cell, const std::array<Vec2<float>, Q>& e);
-static inline const std::array<float, Q> computeEquilibriumState(
-    const MacroscopicState macro,
-    const std::array<Vec2<float>, Q> &e,
-    const std::array<float, Q> &w
-);
-static inline void saveSnapshot(
-    const std::vector<Cell> &grid,
-    const std::array<Vec2<float>, Q> &e,
-    uint32_t t
-);
+static inline void initializeGrid(std::vector<Cell> &grid, const float rho, const Vec2<float> u);
+static inline const MacroscopicState computeMacroscopicState(const Cell &cell);
+static inline const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro);
+static inline void saveSnapshot(const std::vector<Cell> &grid, uint32_t t, std::vector<Vec2<float>>& velocityField, std::vector<uint8_t>& snapshot);
 
 Params g_params;
 
@@ -105,19 +35,15 @@ Params parseSimulationParams(int argc, char *argv[])
     };
 }
 
-void initializeGrid(
-    std::vector<Cell> &grid,
-    const float rho,
-    const Vec2<float> u,
-    const std::array<Vec2<float>, Q> &e,
-    const std::array<float, Q> &w)
+// TODO: clarify the role, and rename rho to rho0 & u to u0
+void initializeGrid(std::vector<Cell> &grid, const float rho, const Vec2<float> u)
 {
     const float cx = g_params.gridX * 0.25f;
     const float cy = g_params.gridY * 0.5f;
     const float radius = g_params.gridY * 0.05f;
 
     // Compute initial equilibrium state
-    const auto feq = computeEquilibriumState({rho, u}, e, w);
+    const auto feq = computeEquilibriumState({rho, u});
 
     // Initialize grid
     for (uint32_t i = 0; i < g_params.gridX; i++)
@@ -132,7 +58,7 @@ void initializeGrid(
     }
 }
 
-const MacroscopicState computeMacroscopicState(const Cell &cell, const std::array<Vec2<float>, Q>& e)
+const MacroscopicState computeMacroscopicState(const Cell &cell)
 {
     // Compute rho and u
     float rho = 0.0f;
@@ -146,10 +72,7 @@ const MacroscopicState computeMacroscopicState(const Cell &cell, const std::arra
     return { rho, u };
 }
 
-const std::array<float, Q> computeEquilibriumState(
-    const MacroscopicState macro,
-    const std::array<Vec2<float>, Q> &e,
-    const std::array<float, Q> &w)
+const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro)
 {
     std::array<float, Q> feq;
     float rho = macro.rho;
@@ -164,72 +87,89 @@ const std::array<float, Q> computeEquilibriumState(
     return feq;
 }
 
-void saveSnapshot(
-    const std::vector<Cell> &grid,
-    const std::array<Vec2<float>, Q> &e,
-    uint32_t t,
-    std::vector<Vec2<float>>& velocityField,
-    std::vector<uint8_t>& snapshot)
+void saveSnapshot(const std::vector<Cell> &grid,
+                  uint32_t t,
+                  std::vector<Vec2<float>> &velocityField,
+                  std::vector<uint8_t> &snapshot)
 {
+    const int X = g_params.gridX;
+    const int Y = g_params.gridY;
+
     // Compute velocity field
-    for (uint32_t i = 0; i < g_params.gridX; i++)
+    for (int j = 0; j < Y; j++)
     {
-        for (uint32_t j = 0; j < g_params.gridY; j++)
+        for (int i = 0; i < X; i++)
         {
-            const Cell &cell = grid[j * g_params.gridX + i];
-            const auto macro = computeMacroscopicState(cell, e);
-            velocityField[j * g_params.gridX + i] = macro.u;
+            const Cell &cell = grid[j * X + i];
+            const auto macro = computeMacroscopicState(cell);
+            velocityField[j * X + i] = macro.u;
         }
     }
 
     // Compute vorticity
-    const float vortScale = 0.05f; // tune experimentally
-    for (uint32_t i = 1; i < g_params.gridX - 1; i++)
+    auto at = [&](int x, int y) -> const Vec2<float> &
     {
-        for (uint32_t j = 1; j < g_params.gridY - 1; j++)
+        x = std::max(0, std::min(x, X - 1));
+        y = std::max(0, std::min(y, Y - 1));
+        return velocityField[y * X + x];
+    };
+
+    std::vector<float> vortField(X * Y);
+    float maxAbsVort = 1e-6f;
+
+    for (int j = 0; j < Y; j++)
+    {
+        for (int i = 0; i < X; i++)
         {
-
-            int idx = (j * g_params.gridX + i) * 3;
-
-            if (grid[j * g_params.gridX + i].isWall)
+            if (grid[j * X + i].isWall)
             {
-                snapshot[idx + 0] = 255;
-                snapshot[idx + 1] = 255;
-                snapshot[idx + 2] = 255;
+                vortField[j * X + i] = 0.0f;
                 continue;
             }
 
-            float duy_dx =
-                (velocityField[j * g_params.gridX + (i + 1)].y -
-                 velocityField[j * g_params.gridX + (i - 1)].y) *
-                0.5f;
-
-            float dux_dy =
-                (velocityField[(j + 1) * g_params.gridX + i].x -
-                 velocityField[(j - 1) * g_params.gridX + i].x) *
-                0.5f;
+            float duy_dx = (at(i + 1, j).y - at(i - 1, j).y) * 0.5f;
+            float dux_dy = (at(i, j + 1).x - at(i, j - 1).x) * 0.5f;
 
             float vort = duy_dx - dux_dy;
 
-            // normalize to [-1,1]
-            float t = vort / vortScale;
-            t = std::max(-1.0f, std::min(t, 1.0f));
+            vortField[j * X + i] = vort;
+            maxAbsVort = std::max(maxAbsVort, std::abs(vort));
+        }
+    }
+
+    const float invScale = 1.0f / maxAbsVort;
+
+    // Color mapping
+    for (int j = 0; j < Y; j++)
+    {
+        for (int i = 0; i < X; i++)
+        {
+            int idx = (j * X + i) * 3;
+
+            if (grid[j * X + i].isWall)
+            {
+                snapshot[idx + 0] = 30;
+                snapshot[idx + 1] = 30;
+                snapshot[idx + 2] = 30;
+                continue;
+            }
+
+            float t = vortField[j * X + i] * invScale;
+            t = std::max(-1.0f, std::min(1.0f, t));
 
             uint8_t r, g, b;
 
-            if (t > 0)
+            if (t > 0.0f)
             {
-                // white -> red
                 r = 255;
-                g = (uint8_t)(255 * (1 - t));
-                b = (uint8_t)(255 * (1 - t));
+                g = (uint8_t)(255 * (1.0f - t));
+                b = (uint8_t)(255 * (1.0f - t));
             }
             else
             {
-                // blue -> white
                 float s = -t;
-                r = (uint8_t)(255 * (1 - s));
-                g = (uint8_t)(255 * (1 - s));
+                r = (uint8_t)(255 * (1.0f - s));
+                g = (uint8_t)(255 * (1.0f - s));
                 b = 255;
             }
 
@@ -239,12 +179,9 @@ void saveSnapshot(
         }
     }
 
-    // Save simulation snapshot
+    // Save image
     std::string filename = "tmp/" + std::to_string(t) + ".png";
-    stbi_write_png(
-        filename.c_str(),
-        static_cast<int>(g_params.gridX), static_cast<int>(g_params.gridY),
-        3, snapshot.data(), g_params.gridX * 3);
+    stbi_write_png(filename.c_str(), X, Y, 3, snapshot.data(), X * 3);
 }
 
 int main(int argc, char *argv[])
@@ -261,40 +198,8 @@ int main(int argc, char *argv[])
 
     // Define initial density & velocity
     // TODO: add to args
-    float rho = 1.0f;
-    Vec2<float> u = {0.2f, 0.0f};
-
-    // Define additional parameters
-    // Velocity directions
-    // NOTE: coordinate system is X-right, Y-up
-    const std::array<Vec2<float>, Q> e = {{
-        {0, 0},   // e0 (rest)
-        {1, 0},   // e1 (right)
-        {0, 1},   // e2 (up)
-        {-1, 0},  // e3 (left)
-        {0, -1},  // e4 (down)
-        {1, 1},   // e5 (up-right)
-        {-1, 1},  // e6 (up-left)
-        {-1, -1}, // e7 (down-left)
-        {1, -1}   // e8 (down-right)
-    }};
-
-    // Opposite directions
-    const std::array<uint32_t, Q> opposite = {
-        0, 3, 4, 1, 2, 7, 8, 5, 6};
-
-    // Directions weights
-    const std::array<float, Q> w = {
-        4.0f / 9.0f,  // w0 (rest)
-        1.0f / 9.0f,  // w1 (right)
-        1.0f / 9.0f,  // w2 (up)
-        1.0f / 9.0f,  // w3 (left)
-        1.0f / 9.0f,  // w4 (down)
-        1.0f / 36.0f, // w5 (up-right)
-        1.0f / 36.0f, // w6 (up-left)
-        1.0f / 36.0f, // w7 (down-left)
-        1.0f / 36.0f, // w8 (down-right)
-    };
+    const float rho0 = 1.0f; // TODO: should be constant throughout the simulation
+    const Vec2<float> u0 = {0.0f, 0.0f};
 
     // Viscosity
     // TODO: nu should be passed through args (nu = 0.1 now)
@@ -304,7 +209,7 @@ int main(int argc, char *argv[])
     // Create & initialize grid to the equilibrium state
     std::vector<Cell> grid(g_params.gridX * g_params.gridY);
     std::vector<Cell> next(g_params.gridX * g_params.gridY);
-    initializeGrid(grid, rho, u, e, w);
+    initializeGrid(grid, rho0, u0);
 
     // SIMULATIONS
     for (uint32_t t = 0; t < g_params.iterations; t++)
@@ -330,10 +235,10 @@ int main(int argc, char *argv[])
                     continue;
 
                 // Compute macroscopic state (cell overall density & velocity)
-                const auto macro = computeMacroscopicState(cell, e);
+                const auto macro = computeMacroscopicState(cell);
 
                 // Compute equilibrium state
-                const auto feq = computeEquilibriumState(macro, e, w);
+                const auto feq = computeEquilibriumState(macro);
 
                 // Collision
                 for (uint32_t k = 0; k < Q; k++)
@@ -401,7 +306,7 @@ int main(int argc, char *argv[])
 
         // VISUALIZATION
         if (t % g_params.snapshotFreq == 0)
-            saveSnapshot(next, e, t, velocityField, snapshot);
+            saveSnapshot(next, t, velocityField, snapshot);
 
         // Swap grids
         std::swap(grid, next);
