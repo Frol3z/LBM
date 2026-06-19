@@ -2,7 +2,8 @@
 #include <cstdint>
 #include <vector>
 #include <array>
-#include <filesystem>
+#include <fstream>
+#include <algorithm>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "external/stb_image_write.h"
@@ -15,15 +16,16 @@ static inline Params parseSimulationParams(int argc, char *argv[]);
 static inline void initializeGrid(std::vector<Cell> &grid, const float rho, const Vec2<float> u);
 static inline const MacroscopicState computeMacroscopicState(const Cell &cell);
 static inline const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro);
-static inline void saveSnapshot(const std::vector<Cell> &grid, uint32_t t, std::vector<Vec2<float>>& velocityField, std::vector<uint8_t>& snapshot);
+static inline void saveSnapshot(const std::vector<Cell> &grid, std::vector<uint8_t>& snapshot, uint32_t t);
+void printProgress(uint32_t t, uint32_t total);
 
 Params g_params;
 
 Params parseSimulationParams(int argc, char *argv[])
 {
-    if (argc < 6)
+    if (argc < 5)
     {
-        std::printf("Usage: ./lbm gridSizeX gridSizeY iterations snapshotFreq logFreq\n");
+        std::printf("Usage: ./lbm gridSizeX gridSizeY iterations snapshotFreq\n");
         std::exit(EXIT_FAILURE);
     }
     return {
@@ -31,7 +33,6 @@ Params parseSimulationParams(int argc, char *argv[])
         static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10)),
         static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 10)),
         static_cast<uint32_t>(std::strtoul(argv[4], nullptr, 10)),
-        static_cast<uint32_t>(std::strtoul(argv[5], nullptr, 10)),
     };
 }
 
@@ -87,101 +88,58 @@ const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro)
     return feq;
 }
 
-void saveSnapshot(const std::vector<Cell> &grid,
-                  uint32_t t,
-                  std::vector<Vec2<float>> &velocityField,
-                  std::vector<uint8_t> &snapshot)
+void saveSnapshot(const std::vector<Cell> &grid, std::vector<Snapshot>& snapshot, uint32_t t)
 {
-    const int X = g_params.gridX;
-    const int Y = g_params.gridY;
-
-    // Compute velocity field
-    for (int j = 0; j < Y; j++)
+    // Fill snapshot data structure
+    for(uint32_t i = 0; i < g_params.gridX; i++)
     {
-        for (int i = 0; i < X; i++)
+        for(uint32_t j = 0; j < g_params.gridY; j++)
         {
-            const Cell &cell = grid[j * X + i];
+            uint32_t idx = j * g_params.gridX + i;
+            const Cell& cell = grid[idx];
             const auto macro = computeMacroscopicState(cell);
-            velocityField[j * X + i] = macro.u;
+            
+            snapshot[idx].rho = macro.rho;
+            snapshot[idx].ux = macro.u.x;
+            snapshot[idx].uy = macro.u.y;
+            snapshot[idx].isWall = static_cast<uint8_t>(cell.isWall);
         }
     }
 
-    // Compute vorticity
-    auto at = [&](int x, int y) -> const Vec2<float> &
+    // Fill snapshot header
+    SnapshotHeader header;
+    header.t = t;
+    header.nx = g_params.gridX;
+    header.ny = g_params.gridY;
+
+    // Save snapshot
+    std::ofstream file("out/simulation.bin", std::ios::binary | std::ios::app);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(
+        reinterpret_cast<const char*>(snapshot.data()),
+        snapshot.size() * sizeof(Snapshot)
+    );
+}
+
+void printProgress(uint32_t t, uint32_t total)
+{
+    const int width = 20; // 20 blocks -> 5% per block
+    float progress = float(t) / float(total);
+
+    int filled = std::clamp(int(progress * width), 0, width);
+
+    std::printf("\r[");
+    for (int i = 0; i < width; i++)
     {
-        x = std::max(0, std::min(x, X - 1));
-        y = std::max(0, std::min(y, Y - 1));
-        return velocityField[y * X + x];
-    };
-
-    std::vector<float> vortField(X * Y);
-    float maxAbsVort = 1e-6f;
-
-    for (int j = 0; j < Y; j++)
-    {
-        for (int i = 0; i < X; i++)
-        {
-            if (grid[j * X + i].isWall)
-            {
-                vortField[j * X + i] = 0.0f;
-                continue;
-            }
-
-            float duy_dx = (at(i + 1, j).y - at(i - 1, j).y) * 0.5f;
-            float dux_dy = (at(i, j + 1).x - at(i, j - 1).x) * 0.5f;
-
-            float vort = duy_dx - dux_dy;
-
-            vortField[j * X + i] = vort;
-            maxAbsVort = std::max(maxAbsVort, std::abs(vort));
-        }
+        if (i < filled)
+            std::printf("█");
+        else
+            std::printf(" ");
     }
 
-    const float invScale = 1.0f / maxAbsVort;
+    std::printf("] %3d%%", int(progress * 100));
 
-    // Color mapping
-    for (int j = 0; j < Y; j++)
-    {
-        for (int i = 0; i < X; i++)
-        {
-            int idx = (j * X + i) * 3;
-
-            if (grid[j * X + i].isWall)
-            {
-                snapshot[idx + 0] = 30;
-                snapshot[idx + 1] = 30;
-                snapshot[idx + 2] = 30;
-                continue;
-            }
-
-            float t = vortField[j * X + i] * invScale;
-            t = std::max(-1.0f, std::min(1.0f, t));
-
-            uint8_t r, g, b;
-
-            if (t > 0.0f)
-            {
-                r = 255;
-                g = (uint8_t)(255 * (1.0f - t));
-                b = (uint8_t)(255 * (1.0f - t));
-            }
-            else
-            {
-                float s = -t;
-                r = (uint8_t)(255 * (1.0f - s));
-                g = (uint8_t)(255 * (1.0f - s));
-                b = 255;
-            }
-
-            snapshot[idx + 0] = r;
-            snapshot[idx + 1] = g;
-            snapshot[idx + 2] = b;
-        }
-    }
-
-    // Save image
-    std::string filename = "tmp/" + std::to_string(t) + ".png";
-    stbi_write_png(filename.c_str(), X, Y, 3, snapshot.data(), X * 3);
+    std::fflush(stdout);
 }
 
 int main(int argc, char *argv[])
@@ -189,12 +147,8 @@ int main(int argc, char *argv[])
     // Parse arguments
     g_params = parseSimulationParams(argc, argv);
 
-    // Create folder for temporary files
-    std::filesystem::create_directories("tmp");
-
-    // Allocate memory for visualization data structures
-    std::vector<Vec2<float>> velocityField(g_params.gridX * g_params.gridY);
-    std::vector<uint8_t> snapshot(g_params.gridX * g_params.gridY * 3);
+    // Allocate memory for snapshot data structure
+    std::vector<Snapshot> snapshot(g_params.gridX * g_params.gridY);
 
     // Define initial density & velocity
     // TODO: add to args
@@ -306,13 +260,12 @@ int main(int argc, char *argv[])
 
         // VISUALIZATION
         if (t % g_params.snapshotFreq == 0)
-            saveSnapshot(next, t, velocityField, snapshot);
+            saveSnapshot(next, snapshot, t);
 
         // Swap grids
         std::swap(grid, next);
 
         // Progress
-        if (t % g_params.logFreq == 0)
-            std::printf("Progress: %d/%d\n", t, g_params.iterations);
+        printProgress(t, g_params.iterations);
     }
 }

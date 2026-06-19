@@ -1,1 +1,4 @@
-pillow==12.2.0
+ImageIO==2.37.3
+imageio-ffmpeg==0.6.0
+numpy==2.4.6
+psutil==7.2.2
