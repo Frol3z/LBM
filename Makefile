@@ -23,7 +23,7 @@ install: venv
 # C++ code compilation
 lbm: lbm.cpp
 	mkdir -p $(OUT_FOLDER)
-	g++ lbm.cpp -I$(INCLUDE_FOLDER) -o $(OUT_FOLDER)/lbm
+	mpic++ lbm.cpp -I$(INCLUDE_FOLDER) -o $(OUT_FOLDER)/lbm
 
 # Post-process
 pp: $(OUT_FOLDER)/simulation.bin
@@ -32,8 +32,11 @@ pp: $(OUT_FOLDER)/simulation.bin
 # Run the simulation & visualize result
 run: install lbm
 	rm -rf $(OUT_FOLDER)/simulation.bin
-	./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
+	srun ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 	make pp
+
+test: lbm
+	srun -N 4 --ntasks-per-node=2 ./lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 
 # Clean up
 clean:
