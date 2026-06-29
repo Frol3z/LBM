@@ -35,8 +35,9 @@ run: install lbm
 	srun ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 	make pp
 
+# TODO: remove
 test: lbm
-	srun -N 4 --ntasks-per-node=2 ./lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
+	srun -N 2 --ntasks-per-node=1 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 
 # Clean up
 clean:

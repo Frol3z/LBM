@@ -233,7 +233,7 @@ int main(int argc, char *argv[])
     int localGridY = g_params.gridY / dims[1];
     int offsetX = coords[0] * localGridX;
     int offsetY = coords[1] * localGridY;
-    uint32_t stride = localGridX * 2;
+    uint32_t stride = localGridX + 2;
 
     // Allocate memory for snapshot data structure (it excludes halo cells)
     std::vector<Snapshot> snapshot(localGridX * localGridY);
