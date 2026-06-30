@@ -21,7 +21,11 @@ static inline void initializeGrid(std::vector<Cell> &grid,
 );
 static inline const MacroscopicState computeMacroscopicState(const Cell &cell);
 static inline const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro);
-static inline void saveSnapshot(const std::vector<Cell> &grid, std::vector<uint8_t>& snapshot, uint32_t t);
+static inline void saveSnapshot(
+    const std::vector<Cell> &grid, std::vector<Snapshot>& snapshot, uint32_t t,
+    uint32_t rank,  uint32_t localGridX, uint32_t localGridY,
+    uint32_t offsetX, uint32_t offsetY, uint32_t stride
+);
 void printProgress(uint32_t t, uint32_t total);
 MPI_Datatype createMPI_CellDatatype();
 
@@ -108,32 +112,46 @@ const std::array<float, Q> computeEquilibriumState(const MacroscopicState macro)
     return feq;
 }
 
-void saveSnapshot(const std::vector<Cell> &grid, std::vector<Snapshot>& snapshot, uint32_t t)
+void saveSnapshot(
+    const std::vector<Cell> &grid, std::vector<Snapshot>& snapshot, uint32_t t,
+    uint32_t rank,  uint32_t localGridX, uint32_t localGridY,
+    uint32_t offsetX, uint32_t offsetY, uint32_t stride
+)
 {
     // Fill snapshot data structure
-    for(uint32_t i = 0; i < g_params.gridX; i++)
+    for(uint32_t i = 1; i <= localGridX; i++)
     {
-        for(uint32_t j = 0; j < g_params.gridY; j++)
+        for(uint32_t j = 1; j <= localGridY; j++)
         {
-            uint32_t idx = j * g_params.gridX + i;
+            uint32_t localIdx = (j - 1) * localGridX + (i - 1); // no halos
+            uint32_t idx = j * stride + i; // with halos
+
             const Cell& cell = grid[idx];
             const auto macro = computeMacroscopicState(cell);
             
-            snapshot[idx].rho = macro.rho;
-            snapshot[idx].ux = macro.u.x;
-            snapshot[idx].uy = macro.u.y;
-            snapshot[idx].isWall = static_cast<uint8_t>(cell.isWall);
+            snapshot[localIdx].rho = macro.rho;
+            snapshot[localIdx].ux = macro.u.x;
+            snapshot[localIdx].uy = macro.u.y;
+            snapshot[localIdx].isWall = static_cast<uint8_t>(cell.isWall);
         }
     }
 
     // Fill snapshot header
     SnapshotHeader header;
     header.t = t;
-    header.nx = g_params.gridX;
-    header.ny = g_params.gridY;
+    header.globalNx = g_params.gridX;
+    header.globalNy = g_params.gridY;
+    header.localNx = localGridX;
+    header.localNy = localGridY;
+    header.offsetX = offsetX;
+    header.offsetY = offsetY;
+    header.rank = rank;
 
     // Save snapshot
-    std::ofstream file("out/simulation.bin", std::ios::binary | std::ios::app);
+    std::ofstream file(
+        "out/simulation_rank_" + std::to_string(rank) + ".bin",
+        std::ios::binary | std::ios::app
+    );
     file.write(reinterpret_cast<const char*>(&header), sizeof(header));
     file.write(
         reinterpret_cast<const char*>(snapshot.data()),
@@ -226,7 +244,7 @@ int main(int argc, char *argv[])
     int north, south, west, east;
     // NOTE: direction 0 - X-axis, direction 1 - Y-axis
     MPI_Cart_shift(comm, 0, 1, &west, &east);
-    MPI_Cart_shift(comm, 1, 1, &south, &north);
+    MPI_Cart_shift(comm, 1, 1, &north, &south);
 
     // Subdivide domain
     int localGridX = g_params.gridX / dims[0];
@@ -256,10 +274,10 @@ int main(int argc, char *argv[])
 
     // Allocate halo exchange buffers
     MPI_Datatype MPI_Cell = createMPI_CellDatatype();
-    std::vector<Cell> sendNorth(localGridX);
-    std::vector<Cell> recvNorth(localGridX);
-    std::vector<Cell> sendSouth(localGridX);
-    std::vector<Cell> recvSouth(localGridX);
+    std::vector<Cell> sendNorth(localGridX + 2);
+    std::vector<Cell> recvNorth(localGridX + 2);
+    std::vector<Cell> sendSouth(localGridX + 2);
+    std::vector<Cell> recvSouth(localGridX + 2);
     std::vector<Cell> sendWest(localGridY);
     std::vector<Cell> recvWest(localGridY);
     std::vector<Cell> sendEast(localGridY);
@@ -268,24 +286,21 @@ int main(int argc, char *argv[])
     // SIMULATIONS
     for (uint32_t t = 0; t < g_params.iterations; t++)
     {
-        // Clean-up next grid
-        for (size_t i = 0; i < next.size(); i++)
-        {
-            next[i].f.fill(0.0f);
-            next[i].isWall = grid[i].isWall;
-        }
-
         // COLLISION PHASE
         for (uint32_t i = 1; i <= localGridX; i++)
         {
             for (uint32_t j = 1; j <= localGridY; j++)
             {
                 // Retrieve current cell reference
-                Cell &cell = grid[j * (localGridX + 2) + i];
+                Cell& cell = grid[j * stride + i];
+                Cell& out = next[j * stride + i];
 
                 // Skip collision phase if cell is a wall
                 if (cell.isWall)
+                {
+                    out = cell;
                     continue;
+                }
 
                 // Compute macroscopic state (cell overall density & velocity)
                 const auto macro = computeMacroscopicState(cell);
@@ -296,55 +311,64 @@ int main(int argc, char *argv[])
                 // Collision
                 for (uint32_t k = 0; k < Q; k++)
                 {
-                    cell.f[k] = cell.f[k] + ((feq[k] - cell.f[k]) * omega);
+                    out.f[k] = cell.f[k] + ((feq[k] - cell.f[k]) * omega);
                 }
             }
         }
 
         // HALO EXCHANGE
-        // Packing halo cells
-        for(uint32_t i = 1; i <= localGridX; i++)
-        {
-            sendNorth[i-1] = grid[1 * stride + i];
-            sendSouth[i-1] = grid[localGridY * stride + i];
-        }
-        for(uint32_t j = 1; j <= localGridY; j++)
-        {
-            uint32_t base = j * stride;
-            sendWest[j-1] = grid[base + 1];
-            sendEast[j-1] = grid[base + localGridX];
-        }
-
-        // Exchange messages
-        MPI_Request reqs[8];
-
-        // TODO: explain tags & replace them with enum
-        // Post receive
-        MPI_Irecv(recvNorth.data(), localGridX, MPI_Cell, north, 0, comm, &reqs[0]);
-        MPI_Irecv(recvSouth.data(), localGridX, MPI_Cell, south, 1, comm, &reqs[1]);
-        MPI_Irecv(recvWest.data(), localGridY, MPI_Cell, west, 2, comm, &reqs[2]);
-        MPI_Irecv(recvEast.data(), localGridY, MPI_Cell, east, 3, comm, &reqs[3]);
-
-        // Post send
-        MPI_Isend(sendNorth.data(), localGridX, MPI_Cell, north, 1, comm, &reqs[4]);
-        MPI_Isend(sendSouth.data(), localGridX, MPI_Cell, south, 0, comm, &reqs[5]);
-        MPI_Isend(sendWest.data(), localGridY, MPI_Cell, west, 3, comm, &reqs[6]);
-        MPI_Isend(sendEast.data(), localGridY, MPI_Cell, east, 2, comm, &reqs[7]);
-
-        // Wait for completion (blocking)
-        MPI_Waitall(8, reqs, MPI_STATUSES_IGNORE);
-
-        // Unpacking
-        for (uint32_t i = 1; i <= localGridX; i++)
-        {
-            grid[0 * stride + i] = recvNorth[i - 1];
-            grid[(localGridY + 1) * stride + i] = recvSouth[i - 1];
-        }
-
+        // Pack W/E
         for (uint32_t j = 1; j <= localGridY; j++)
         {
-            grid[j * stride + 0] = recvWest[j - 1];
-            grid[j * stride + (localGridX + 1)] = recvEast[j - 1];
+            uint32_t base = j * stride;
+            sendWest[j-1] = next[base + 1];
+            sendEast[j-1] = next[base + localGridX];
+        }
+
+        // Exchange W/E halos
+        MPI_Sendrecv(
+            sendWest.data(), localGridY, MPI_Cell, west, 2,
+            recvEast.data(), localGridY, MPI_Cell, east, 2,
+            comm, MPI_STATUS_IGNORE
+        );
+
+        MPI_Sendrecv(
+            sendEast.data(), localGridY, MPI_Cell, east, 3,
+            recvWest.data(), localGridY, MPI_Cell, west, 3,
+            comm, MPI_STATUS_IGNORE
+        );
+
+        // Unpack W/E
+        for (uint32_t j = 1; j <= localGridY; j++)
+        {
+            next[j * stride + 0]               = recvWest[j - 1];
+            next[j * stride + (localGridX + 1)] = recvEast[j - 1];
+        }
+
+        // Pack N/S (with corners)
+        for (uint32_t i = 0; i <= localGridX + 1; i++)
+        {
+            sendNorth[i] = next[1          * stride + i];
+            sendSouth[i] = next[localGridY * stride + i];
+        }
+
+        // Exchange N/S halos
+        MPI_Sendrecv(
+            sendNorth.data(), localGridX + 2, MPI_Cell, north, 0,
+            recvSouth.data(), localGridX + 2, MPI_Cell, south, 0,
+            comm, MPI_STATUS_IGNORE
+        );
+        MPI_Sendrecv(
+            sendSouth.data(), localGridX + 2, MPI_Cell, south, 1,
+            recvNorth.data(), localGridX + 2, MPI_Cell, north, 1,
+            comm, MPI_STATUS_IGNORE
+        );
+
+        // Unpack N/S
+        for (uint32_t i = 0; i <= localGridX + 1; i++)
+        {
+            next[0 * stride + i] = recvNorth[i];
+            next[(localGridY + 1) * stride + i] = recvSouth[i];
         }
 
         // STREAMING PHASE
@@ -352,56 +376,63 @@ int main(int argc, char *argv[])
         {
             for (int j = 1; j <= localGridY; j++)
             {
-                Cell &dstCell = next[j * stride + i];
+                Cell &dstCell = grid[j * stride + i];
 
                 for (int k = 0; k < Q; k++)
                 {
                     int srcI = i - (int)e[k].x;
                     int srcJ = j - (int)e[k].y;
 
-                    // Left global boundary
-                    if (coords[0] == 0 && srcI == 0)
+                    int srcIdx = srcJ * stride + srcI;
+
+                    // Walls
+                    if (next[srcIdx].isWall)
+                    {
+                        dstCell.f[k] = next[j * stride + i].f[opposite[k]];
+                        continue;
+                    }
+
+                    // Left inlet
+                    if (coords[0] == 0 && srcI <= 0)
                     {
                         float rho = 1.0f;
                         Vec2<float> u = {0.2f, 0.0f};
 
                         float eu = e[k].x * u.x + e[k].y * u.y;
                         float u2 = u.x * u.x + u.y * u.y;
-
                         dstCell.f[k] = w[k] * rho * (1.0f + 3.0f * eu + 4.5f * eu * eu - 1.5f * u2);
 
                         continue;
                     }
 
-                    // Right global boundary
-                    if (coords[0] == dims[0]-1 && srcI == localGridX+1)
+                    // Right outlet
+                    if (coords[0] == dims[0] - 1 && srcI >= localGridX + 1)
                     {
-                        dstCell.f[k] = grid[j * stride + localGridX].f[k];
+                        dstCell.f[k] = next[j * stride + i].f[k];
                         continue;
                     }
 
-                    // Top/bottom global boundaries
-                    if ((coords[1] == 0 && srcJ == 0) || (coords[1] == dims[1]-1 && srcJ == localGridY+1))
+                    // Top/bottom walls
+                    if ((coords[1] == 0 && srcJ <= 0) ||
+                        (coords[1] == dims[1] - 1 && srcJ >= localGridY + 1))
                     {
-                        dstCell.f[k] = grid[j * stride + i].f[opposite[k]];
+                        dstCell.f[k] = next[j * stride + i].f[opposite[k]];
                         continue;
                     }
 
-                    // Normal case
-                    dstCell.f[k] = grid[srcJ * stride + srcI].f[k];
+                    // Normal streaming
+                    dstCell.f[k] = next[srcIdx].f[k];
                 }
             }
         }
 
         // VISUALIZATION
-        //if (t % g_params.snapshotFreq == 0)
-            //saveSnapshot(next, snapshot, t);
-
-        // Swap grids
-        std::swap(grid, next);
+        if (t % g_params.snapshotFreq == 0)
+            saveSnapshot(grid, snapshot, t, rank, localGridX, localGridY, offsetX, offsetY, stride);
 
         // Progress
-        printProgress(t, g_params.iterations);
+        if (rank == 0)
+            printProgress(t, g_params.iterations);
     }
 
     // Terminate MPI

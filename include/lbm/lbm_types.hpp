@@ -28,9 +28,14 @@ struct MacroscopicState
 
 struct SnapshotHeader
 {
-    uint32_t t;     // Iteration
-    uint32_t nx;    // Grid size
-    uint32_t ny;
+    uint32_t t;             // Iteration
+    uint32_t globalNx;      // Global grid size
+    uint32_t globalNy;
+    uint32_t localNx;       // Local grid size
+    uint32_t localNy;
+    uint32_t offsetX;
+    uint32_t offsetY;
+    uint32_t rank;
 };
 
 // Enforce compact alignment
@@ -43,3 +48,10 @@ struct Snapshot
     uint8_t isWall;
 };
 #pragma pack(pop)
+
+enum class Tag {
+    North = 0,
+    South = 1,
+    West = 2,
+    East = 3
+};
