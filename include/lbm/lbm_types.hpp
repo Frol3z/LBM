@@ -49,9 +49,22 @@ struct Snapshot
 };
 #pragma pack(pop)
 
-enum class Tag {
-    North = 0,
-    South = 1,
-    West = 2,
-    East = 3
+// Message tag
+enum Tag
+{
+    NORTH = 0,
+    SOUTH = 1,
+    WEST = 2,
+    EAST = 3
+};
+
+// Performance measurement stuff
+enum Section
+{
+    INITIALIZATION = 0,
+    COLLISION,
+    HALO,
+    STREAMING,
+    SNAPSHOT_IO,
+    NUM_SECTIONS
 };

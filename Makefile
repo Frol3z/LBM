@@ -13,16 +13,20 @@ SNAPSHOT_FREQUENCY = 10
 
 # Create Python virtual environment
 venv:
+	@echo "Setting up Python virtual environment..."
 	python3 -m venv $(VENV)
 	$(PIP) install --upgrade pip
+	@echo "Done!"
 
 # Install Python dependencies
 install: venv
+	@echo "Installing Python dependencies..."
 	$(PIP) install -r requirements.txt
+	@echo "Done!"
 
 # C++ code compilation
 lbm: lbm.cpp
-	mkdir -p $(OUT_FOLDER)
+	@mkdir -p $(OUT_FOLDER)
 	mpic++ lbm.cpp -I$(INCLUDE_FOLDER) -o $(OUT_FOLDER)/lbm
 
 # Post-process
@@ -35,10 +39,25 @@ pp:
 
 # Run the simulation & visualize result
 run: install lbm
-	rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
-	srun -N 1 --ntasks-per-node=8 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
+	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
+	srun -N 1 --ntasks-per-node=32 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 	make pp
+
+# Run benchmarks across multiple process counts to generate profiling data
+profiling_benchmark: install lbm
+	@echo "Starting MPI scaling benchmark series..."
+	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
+	@rm -f lbm_perf_data.csv
+	@for procs in 1 2 4 8 16 ; do \
+		echo "----------------------------------------------------"; \
+		echo "Running with 1 Node and $$procs Processes..."; \
+		echo "----------------------------------------------------"; \
+		srun -N 1 --ntasks-per-node=$$procs ./$(OUT_FOLDER)/lbm \
+			$(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY); \
+	done
+	@echo "Benchmark series complete. Data accumulated in lbm_perf_data.csv"
 
 # Clean up
 clean:
-	rm -rf $(OUT_FOLDER)
+	@rm lbm_perf_data.csv
+	@rm -rf $(OUT_FOLDER)

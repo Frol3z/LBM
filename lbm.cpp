@@ -26,6 +26,11 @@ static inline void saveSnapshot(
     uint32_t rank,  uint32_t localGridX, uint32_t localGridY,
     uint32_t offsetX, uint32_t offsetY, uint32_t stride
 );
+void savePerformanceToCSV(
+    const std::string& filename, 
+    int numRanks, uint32_t gridX, uint32_t gridY, uint32_t iterations,
+    const double* minTimes, const double* maxTimes, const double* sumTimes
+);
 void printProgress(uint32_t t, uint32_t total);
 MPI_Datatype createMPI_CellDatatype();
 
@@ -159,6 +164,39 @@ void saveSnapshot(
     );
 }
 
+void savePerformanceToCSV(
+    const std::string& filename, 
+    int numRanks, uint32_t gridX, uint32_t gridY, uint32_t iterations,
+    const double* minTimes, const double* maxTimes, const double* sumTimes) 
+{
+    // Open output fstream in append mode
+    std::ofstream csv(filename, std::ios::app);
+    
+    // If the file is new, write a descriptive header row first
+    std::ifstream checkEmpty(filename);
+    if (checkEmpty.peek() == std::ifstream::traits_type::eof()) {
+        csv << "Ranks,GridX,GridY,Iterations,"
+            << "Init_Min,Init_Max,Init_Avg,"
+            << "Coll_Min,Coll_Max,Coll_Avg,"
+            << "Stream_Min,Stream_Max,Stream_Avg,"
+            << "Halo_Min,Halo_Max,Halo_Avg,"
+            << "IO_Min,IO_Max,IO_Avg\n";
+    }
+    checkEmpty.close();
+
+    // Write out the configuration variables followed by the metrics
+    csv << numRanks << "," << gridX << "," << gridY << "," << iterations << ",";
+    
+    // Loop through our 5 sections and log min, max, and avg
+    for (int i = 0; i < Section::NUM_SECTIONS; ++i) {
+        double avg = sumTimes[i] / numRanks;
+        csv << minTimes[i] << "," << maxTimes[i] << "," << avg;
+        if (i < Section::NUM_SECTIONS - 1) csv << ",";
+    }
+    csv << "\n";
+    csv.close();
+}
+
 void printProgress(uint32_t t, uint32_t total)
 {
     const int width = 20; // 20 blocks -> 5% per block
@@ -253,6 +291,10 @@ int main(int argc, char *argv[])
     int offsetY = coords[1] * localGridY;
     uint32_t stride = localGridX + 2;
 
+    // Timers allocation
+    double t0, t1;
+    t0 = MPI_Wtime();
+
     // Allocate memory for snapshot data structure (it excludes halo cells)
     std::vector<Snapshot> snapshot(localGridX * localGridY);
 
@@ -283,10 +325,17 @@ int main(int argc, char *argv[])
     std::vector<Cell> sendEast(localGridY);
     std::vector<Cell> recvEast(localGridY);
 
+    // Initialize performance variables
+    std::array<double, Section::NUM_SECTIONS> tSection;
+    t1 = MPI_Wtime();
+    tSection[Section::INITIALIZATION] = (t1 - t0);
+
     // SIMULATIONS
+    double loopStart = MPI_Wtime();
     for (uint32_t t = 0; t < g_params.iterations; t++)
     {
         // COLLISION PHASE
+        t0 = MPI_Wtime();
         for (uint32_t i = 1; i <= localGridX; i++)
         {
             for (uint32_t j = 1; j <= localGridY; j++)
@@ -315,8 +364,11 @@ int main(int argc, char *argv[])
                 }
             }
         }
+        t1 = MPI_Wtime();
+        tSection[Section::COLLISION] += (t1 - t0);
 
         // HALO EXCHANGE
+        t0 = MPI_Wtime();
         // Pack W/E
         for (uint32_t j = 1; j <= localGridY; j++)
         {
@@ -370,8 +422,11 @@ int main(int argc, char *argv[])
             next[0 * stride + i] = recvNorth[i];
             next[(localGridY + 1) * stride + i] = recvSouth[i];
         }
+        t1 = MPI_Wtime();
+        tSection[Section::HALO] += (t1 - t0);
 
         // STREAMING PHASE
+        t0 = MPI_Wtime();
         for (int i = 1; i <= localGridX; i++)
         {
             for (int j = 1; j <= localGridY; j++)
@@ -425,14 +480,63 @@ int main(int argc, char *argv[])
                 }
             }
         }
+        t1 = MPI_Wtime();
+        tSection[Section::STREAMING] += (t1 - t0);
 
         // VISUALIZATION
         if (t % g_params.snapshotFreq == 0)
+        {
+            t0 = MPI_Wtime();
             saveSnapshot(grid, snapshot, t, rank, localGridX, localGridY, offsetX, offsetY, stride);
+            t1 = MPI_Wtime();
+            tSection[Section::SNAPSHOT_IO] += (t1 - t0);
+        }
 
         // Progress
         if (rank == 0)
             printProgress(t, g_params.iterations);
+    }
+
+    // New line
+    if (rank == 0)
+        std::cout << std::endl;
+
+    // Elaborate performance measurements
+    // TODO: move into a dedicated function
+    double maxTimes[NUM_SECTIONS] = {0.0};
+    double minTimes[NUM_SECTIONS] = {0.0};
+    double sumTimes[NUM_SECTIONS] = {0.0};
+
+    MPI_Reduce(tSection.data(), maxTimes, NUM_SECTIONS, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(tSection.data(), minTimes, NUM_SECTIONS, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+    MPI_Reduce(tSection.data(), sumTimes, NUM_SECTIONS, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) 
+    {
+        const char* labels[NUM_SECTIONS] = {
+            "Initialization", 
+            "Collision", 
+            "Streaming", 
+            "Halo Exchange", 
+            "Snapshot I/O"
+        };
+
+        std::printf("\n==================== PERFORMANCE REPORT ====================\n");
+        std::printf("%-16s | %-12s | %-12s | %-12s\n", "Section Name", "Min (s)", "Max (s)", "Avg (s)");
+        std::printf("------------------------------------------------------------\n");
+        
+        for (int i = 0; i < NUM_SECTIONS; ++i) 
+        {
+            // Calculate the true average by dividing the sum by total MPI processes (size)
+            double avgTime = sumTimes[i] / size;
+            
+            std::printf("%-16s | %12.5f | %12.5f | %12.5f\n", 
+                       labels[i], minTimes[i], maxTimes[i], avgTime);
+        }
+        std::printf("============================================================\n");
+
+        // Save to CSV for later visualization
+        savePerformanceToCSV("lbm_perf_data.csv", size, g_params.gridX, g_params.gridY, g_params.iterations, minTimes, maxTimes, sumTimes);
     }
 
     // Terminate MPI
