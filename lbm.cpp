@@ -178,8 +178,8 @@ void savePerformanceToCSV(
         csv << "Ranks,GridX,GridY,Iterations,"
             << "Init_Min,Init_Max,Init_Avg,"
             << "Coll_Min,Coll_Max,Coll_Avg,"
-            << "Stream_Min,Stream_Max,Stream_Avg,"
             << "Halo_Min,Halo_Max,Halo_Avg,"
+            << "Stream_Min,Stream_Max,Stream_Avg,"
             << "IO_Min,IO_Max,IO_Avg\n";
     }
     checkEmpty.close();
@@ -326,7 +326,7 @@ int main(int argc, char *argv[])
     std::vector<Cell> recvEast(localGridY);
 
     // Initialize performance variables
-    std::array<double, Section::NUM_SECTIONS> tSection;
+    std::array<double, Section::NUM_SECTIONS> tSection = {};
     t1 = MPI_Wtime();
     tSection[Section::INITIALIZATION] = (t1 - t0);
 
@@ -336,9 +336,10 @@ int main(int argc, char *argv[])
     {
         // COLLISION PHASE
         t0 = MPI_Wtime();
-        for (uint32_t i = 1; i <= localGridX; i++)
+        #pragma omp parallel for
+        for (uint32_t j = 1; j <= localGridY; j++)
         {
-            for (uint32_t j = 1; j <= localGridY; j++)
+            for (uint32_t i = 1; i <= localGridX; i++)
             {
                 // Retrieve current cell reference
                 Cell& cell = grid[j * stride + i];
@@ -368,62 +369,65 @@ int main(int argc, char *argv[])
         tSection[Section::COLLISION] += (t1 - t0);
 
         // HALO EXCHANGE
-        t0 = MPI_Wtime();
-        // Pack W/E
-        for (uint32_t j = 1; j <= localGridY; j++)
+        if (size > 1)
         {
-            uint32_t base = j * stride;
-            sendWest[j-1] = next[base + 1];
-            sendEast[j-1] = next[base + localGridX];
+            t0 = MPI_Wtime();
+            // Pack W/E
+            for (uint32_t j = 1; j <= localGridY; j++)
+            {
+                uint32_t base = j * stride;
+                sendWest[j-1] = next[base + 1];
+                sendEast[j-1] = next[base + localGridX];
+            }
+    
+            // Exchange W/E halos
+            MPI_Sendrecv(
+                sendWest.data(), localGridY, MPI_Cell, west, 2,
+                recvEast.data(), localGridY, MPI_Cell, east, 2,
+                comm, MPI_STATUS_IGNORE
+            );
+    
+            MPI_Sendrecv(
+                sendEast.data(), localGridY, MPI_Cell, east, 3,
+                recvWest.data(), localGridY, MPI_Cell, west, 3,
+                comm, MPI_STATUS_IGNORE
+            );
+    
+            // Unpack W/E
+            for (uint32_t j = 1; j <= localGridY; j++)
+            {
+                next[j * stride + 0]               = recvWest[j - 1];
+                next[j * stride + (localGridX + 1)] = recvEast[j - 1];
+            }
+    
+            // Pack N/S (with corners)
+            for (uint32_t i = 0; i <= localGridX + 1; i++)
+            {
+                sendNorth[i] = next[1          * stride + i];
+                sendSouth[i] = next[localGridY * stride + i];
+            }
+    
+            // Exchange N/S halos
+            MPI_Sendrecv(
+                sendNorth.data(), localGridX + 2, MPI_Cell, north, 0,
+                recvSouth.data(), localGridX + 2, MPI_Cell, south, 0,
+                comm, MPI_STATUS_IGNORE
+            );
+            MPI_Sendrecv(
+                sendSouth.data(), localGridX + 2, MPI_Cell, south, 1,
+                recvNorth.data(), localGridX + 2, MPI_Cell, north, 1,
+                comm, MPI_STATUS_IGNORE
+            );
+    
+            // Unpack N/S
+            for (uint32_t i = 0; i <= localGridX + 1; i++)
+            {
+                next[0 * stride + i] = recvNorth[i];
+                next[(localGridY + 1) * stride + i] = recvSouth[i];
+            }
+            t1 = MPI_Wtime();
+            tSection[Section::HALO] += (t1 - t0);
         }
-
-        // Exchange W/E halos
-        MPI_Sendrecv(
-            sendWest.data(), localGridY, MPI_Cell, west, 2,
-            recvEast.data(), localGridY, MPI_Cell, east, 2,
-            comm, MPI_STATUS_IGNORE
-        );
-
-        MPI_Sendrecv(
-            sendEast.data(), localGridY, MPI_Cell, east, 3,
-            recvWest.data(), localGridY, MPI_Cell, west, 3,
-            comm, MPI_STATUS_IGNORE
-        );
-
-        // Unpack W/E
-        for (uint32_t j = 1; j <= localGridY; j++)
-        {
-            next[j * stride + 0]               = recvWest[j - 1];
-            next[j * stride + (localGridX + 1)] = recvEast[j - 1];
-        }
-
-        // Pack N/S (with corners)
-        for (uint32_t i = 0; i <= localGridX + 1; i++)
-        {
-            sendNorth[i] = next[1          * stride + i];
-            sendSouth[i] = next[localGridY * stride + i];
-        }
-
-        // Exchange N/S halos
-        MPI_Sendrecv(
-            sendNorth.data(), localGridX + 2, MPI_Cell, north, 0,
-            recvSouth.data(), localGridX + 2, MPI_Cell, south, 0,
-            comm, MPI_STATUS_IGNORE
-        );
-        MPI_Sendrecv(
-            sendSouth.data(), localGridX + 2, MPI_Cell, south, 1,
-            recvNorth.data(), localGridX + 2, MPI_Cell, north, 1,
-            comm, MPI_STATUS_IGNORE
-        );
-
-        // Unpack N/S
-        for (uint32_t i = 0; i <= localGridX + 1; i++)
-        {
-            next[0 * stride + i] = recvNorth[i];
-            next[(localGridY + 1) * stride + i] = recvSouth[i];
-        }
-        t1 = MPI_Wtime();
-        tSection[Section::HALO] += (t1 - t0);
 
         // STREAMING PHASE
         t0 = MPI_Wtime();
@@ -516,8 +520,8 @@ int main(int argc, char *argv[])
         const char* labels[NUM_SECTIONS] = {
             "Initialization", 
             "Collision", 
-            "Streaming", 
             "Halo Exchange", 
+            "Streaming", 
             "Snapshot I/O"
         };
 

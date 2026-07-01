@@ -27,7 +27,7 @@ install: venv
 # C++ code compilation
 lbm: lbm.cpp
 	@mkdir -p $(OUT_FOLDER)
-	mpic++ lbm.cpp -I$(INCLUDE_FOLDER) -o $(OUT_FOLDER)/lbm
+	mpic++ -fopenmp lbm.cpp -I$(INCLUDE_FOLDER) -o $(OUT_FOLDER)/lbm
 
 # Post-process
 pp:
@@ -40,10 +40,18 @@ pp:
 # Run the simulation & visualize result
 run: install lbm
 	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
-	srun -N 1 --ntasks-per-node=32 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
+	OMP_NUM_THREADS=6
+	# Elaborate further on cpu-per-task
+	srun --cpus-per-task=6 -N 1 --ntasks-per-node=4 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 	make pp
 
-# Run benchmarks across multiple process counts to generate profiling data
+# Clean up
+clean:
+	@rm lbm_perf_data.csv
+	@rm -rf $(OUT_FOLDER)
+
+# BENCHMARKS
+# Profiling without OpenMP
 profiling_benchmark: install lbm
 	@echo "Starting MPI scaling benchmark series..."
 	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
@@ -53,11 +61,20 @@ profiling_benchmark: install lbm
 		echo "Running with 1 Node and $$procs Processes..."; \
 		echo "----------------------------------------------------"; \
 		srun -N 1 --ntasks-per-node=$$procs ./$(OUT_FOLDER)/lbm \
-			$(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY); \
+			$(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) 999999; \
 	done
 	@echo "Benchmark series complete. Data accumulated in lbm_perf_data.csv"
 
-# Clean up
-clean:
-	@rm lbm_perf_data.csv
-	@rm -rf $(OUT_FOLDER)
+# Profiling with OpenMP (1 MPI task)
+omp_scaling_benchmark: install lbm
+	@echo "Starting Pure OpenMP scaling benchmark series..."
+	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
+	@rm -f lbm_perf_data.csv
+	# Set snapshot frequency to a massive number to kill I/O bottlenecks during testing!
+	@for threads in 1 2 4 8 12 16 24 ; do \
+		echo "----------------------------------------------------"; \
+		echo "Running with 1 MPI Task and $$threads OpenMP Threads..."; \
+		echo "----------------------------------------------------"; \
+		OMP_NUM_THREADS=$$threads srun -N 1 --ntasks-per-node=1 --cpus-per-task=$$threads \
+			./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) 999999; \
+	done
