@@ -6,10 +6,11 @@ INCLUDE_FOLDER = include
 OUT_FOLDER = out
 
 # Executable args
-GRID_SIZE_X = 256
-GRID_SIZE_Y = 128
-ITERATIONS = 1000
-SNAPSHOT_FREQUENCY = 10
+GRID_SIZE_X = 512
+GRID_SIZE_Y = 256
+ITERATIONS = 10000
+SNAPSHOT_FREQUENCY = 30
+NODES = 5
 
 # Create Python virtual environment
 venv:
@@ -35,46 +36,51 @@ pp:
 		--pattern "$(OUT_FOLDER)/simulation_rank_*.bin" \
 		--mode vorticity \
 		--out simulation.mp4 \
-		--fps 60
+		--iterations $(ITERATIONS)
 
 # Run the simulation & visualize result
 run: install lbm
 	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
-	OMP_NUM_THREADS=6
-	# Elaborate further on cpu-per-task
-	srun --cpus-per-task=6 -N 1 --ntasks-per-node=4 ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
+	OMP_NUM_THREADS=12
+	srun --cpus-per-task=12 --ntasks-per-node=2 -N$(NODES) ./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) $(SNAPSHOT_FREQUENCY)
 	make pp
 
 # Clean up
 clean:
-	@rm lbm_perf_data.csv
+	@rm performance_data.csv
 	@rm -rf $(OUT_FOLDER)
 
-# BENCHMARKS
-# Profiling without OpenMP
-profiling_benchmark: install lbm
-	@echo "Starting MPI scaling benchmark series..."
-	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
-	@rm -f lbm_perf_data.csv
-	@for procs in 1 2 4 8 16 ; do \
-		echo "----------------------------------------------------"; \
-		echo "Running with 1 Node and $$procs Processes..."; \
-		echo "----------------------------------------------------"; \
-		srun -N 1 --ntasks-per-node=$$procs ./$(OUT_FOLDER)/lbm \
-			$(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) 999999; \
-	done
-	@echo "Benchmark series complete. Data accumulated in lbm_perf_data.csv"
+# MPI strong scaling benchmark
+mpi_strong_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/mpi_strong_scaling.sh
 
-# Profiling with OpenMP (1 MPI task)
-omp_scaling_benchmark: install lbm
-	@echo "Starting Pure OpenMP scaling benchmark series..."
-	@rm -rf $(OUT_FOLDER)/simulation_rank_*.bin
-	@rm -f lbm_perf_data.csv
-	# Set snapshot frequency to a massive number to kill I/O bottlenecks during testing!
-	@for threads in 1 2 4 8 12 16 24 ; do \
-		echo "----------------------------------------------------"; \
-		echo "Running with 1 MPI Task and $$threads OpenMP Threads..."; \
-		echo "----------------------------------------------------"; \
-		OMP_NUM_THREADS=$$threads srun -N 1 --ntasks-per-node=1 --cpus-per-task=$$threads \
-			./$(OUT_FOLDER)/lbm $(GRID_SIZE_X) $(GRID_SIZE_Y) $(ITERATIONS) 999999; \
-	done
+# MPI weak scaling benchmark
+mpi_weak_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/mpi_weak_scaling.sh
+
+# OpenMP strong scaling benchmark
+omp_strong_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/omp_strong_scaling.sh
+
+# OpenMP weak scaling benchmark
+omp_weak_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/omp_weak_scaling.sh
+
+# Hybrid grid benchmark
+hybrid_grid: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/hybrid_grid.sh
+
+# Hybrid strong-scaling benchmark
+hybrid_strong_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/hybrid_strong_scaling.sh
+
+# Hybrid weak-scaling benchmark
+hybrid_weak_scaling: install lbm
+	@rm -f performance_data.csv
+	sbatch benchmarks/hybrid_weak_scaling.sh

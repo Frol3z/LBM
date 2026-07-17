@@ -2,4 +2,5 @@
 tmp/
 out/
 simulation.*
-lbm_perf_data.csv
+performance_data.csv
+benchmarks/logs/

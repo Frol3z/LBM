@@ -6,12 +6,8 @@ import glob
 import os
 
 
-# =========================
-# Binary layout (UPDATED)
-# =========================
-
-HEADER_FMT = "IIIIIIII"
-# t, globalNx, globalNy, localNx, localNy, offsetX, offsetY, rank
+# Binary layout
+HEADER_FMT = "IIIIIIII" # t, globalNx, globalNy, localNx, localNy, offsetX, offsetY, rank
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 CELL_DTYPE = np.dtype([
@@ -22,10 +18,7 @@ CELL_DTYPE = np.dtype([
 ])
 
 
-# =========================
 # Field computations
-# =========================
-
 def compute_vorticity(ux, uy):
     duy_dx = np.gradient(uy, axis=1)
     dux_dy = np.gradient(ux, axis=0)
@@ -42,10 +35,7 @@ def compute_field(mode, rho, ux, uy):
     raise ValueError(f"Unknown mode: {mode}")
 
 
-# =========================
 # Color mapping
-# =========================
-
 def to_rgb(field, wall):
     field = np.nan_to_num(field)
 
@@ -74,10 +64,7 @@ def to_rgb(field, wall):
     return img
 
 
-# =========================
 # Snapshot reader
-# =========================
-
 def read_next_snapshot(f):
     header_bytes = f.read(HEADER_SIZE)
     if len(header_bytes) != HEADER_SIZE:
@@ -102,16 +89,13 @@ def read_next_snapshot(f):
     return t, gnx, gny, lnx, lny, ox, oy, rank, data
 
 
-# =========================
-# Build full frames
-# =========================
-
-def build_video(input_pattern, output_file, mode, fps):
+# Video builder
+def build_video(input_pattern, output_file, mode, total_iterations, sec_per_iter):
     files = sorted(glob.glob(input_pattern))
     if not files:
         raise RuntimeError("No input files found")
 
-    # open all ranks
+    # Open all ranks
     streams = [open(f, "rb") for f in files]
 
     frames = []
@@ -119,7 +103,7 @@ def build_video(input_pattern, output_file, mode, fps):
     while True:
         snapshots = []
 
-        # read one timestep from each rank
+        # Read one timestep from each rank
         for f in streams:
             snap = read_next_snapshot(f)
             if snap is None:
@@ -129,7 +113,7 @@ def build_video(input_pattern, output_file, mode, fps):
         if not snapshots:
             break
 
-        # assume consistent global size
+        # Assume consistent global size
         _, gnx, gny, *_ = snapshots[0]
 
         rho = np.zeros((gny, gnx), dtype=np.float32)
@@ -137,7 +121,7 @@ def build_video(input_pattern, output_file, mode, fps):
         uy = np.zeros((gny, gnx), dtype=np.float32)
         wall = np.zeros((gny, gnx), dtype=np.uint8)
 
-        # stitch all ranks
+        # Stitch all ranks
         for snap in snapshots:
             t, _, _, lnx, lny, ox, oy, _, data = snap
 
@@ -156,33 +140,30 @@ def build_video(input_pattern, output_file, mode, fps):
     for f in streams:
         f.close()
 
-    if not frames:
+    num_frames = len(frames)
+    if num_frames == 0:
         raise RuntimeError("No frames decoded")
 
-    imageio.mimsave(output_file, frames, fps=fps)
+    target_duration = total_iterations * sec_per_iter
+    calculated_fps = max(1.0, num_frames / target_duration)
+    print(f"Iterations: {total_iterations} -> Target Duration: {target_duration:.2f}s")
+    print(f"Decoded {num_frames} frames. Calculated FPS: {calculated_fps:.2f}")
+
+    imageio.mimsave(output_file, frames, fps=calculated_fps)
     print(f"Saved: {output_file}")
 
 
-# =========================
 # CLI
-# =========================
-
 def main():
     parser = argparse.ArgumentParser()
-
-    parser.add_argument("--pattern", required=True,
-                        help="e.g. out/simulation_rank_*.bin")
-
-    parser.add_argument("--mode",
-                        choices=["density", "velocity", "vorticity"],
-                        required=True)
-
+    parser.add_argument("--pattern", required=True, help="e.g. out/simulation_rank_*.bin")
+    parser.add_argument("--mode", choices=["density", "velocity", "vorticity"], required=True)
     parser.add_argument("--out", default="out.mp4")
-    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--iterations", type=int, required=True, help="Total number of iterations of the simulation")
+    parser.add_argument("--sec-per-iter", type=float, default=0.001, help="How many seconds of video per single iteration (default: 0.001)")
 
     args = parser.parse_args()
-
-    build_video(args.pattern, args.out, args.mode, args.fps)
+    build_video(args.pattern, args.out, args.mode, args.iterations, args.sec_per_iter)
 
 
 if __name__ == "__main__":

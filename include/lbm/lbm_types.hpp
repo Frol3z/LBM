@@ -49,15 +49,6 @@ struct Snapshot
 };
 #pragma pack(pop)
 
-// Message tag
-enum Tag
-{
-    NORTH = 0,
-    SOUTH = 1,
-    WEST = 2,
-    EAST = 3
-};
-
 // Performance measurement stuff
 enum Section
 {
@@ -66,5 +57,6 @@ enum Section
     HALO,
     STREAMING,
     SNAPSHOT_IO,
+    SIMULATION,
     NUM_SECTIONS
 };

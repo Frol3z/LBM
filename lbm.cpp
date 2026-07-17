@@ -68,9 +68,10 @@ void initializeGrid(std::vector<Cell> &grid,
     int stride = localGridX + 2;
 
     // NOTE: 1 & local* are the halo cells indices
-    for (int i = 1; i <= localGridX; i++)
+    #pragma omp parallel for
+    for (int j = 1; j <= localGridY; j++)
     {
-        for (int j = 1; j <= localGridY; j++)
+        for (int i = 1; i <= localGridX; i++)
         {
             int globalX = offsetX + (i - 1);
             int globalY = offsetY + (j - 1);
@@ -123,10 +124,11 @@ void saveSnapshot(
     uint32_t offsetX, uint32_t offsetY, uint32_t stride
 )
 {
-    // Fill snapshot data structure
-    for(uint32_t i = 1; i <= localGridX; i++)
+    // Fill snapshot data structure excluding halo cells
+    #pragma omp parallel for
+    for(uint32_t j = 1; j <= localGridY; j++)
     {
-        for(uint32_t j = 1; j <= localGridY; j++)
+        for(uint32_t i = 1; i <= localGridX; i++)
         {
             uint32_t localIdx = (j - 1) * localGridX + (i - 1); // no halos
             uint32_t idx = j * stride + i; // with halos
@@ -180,7 +182,8 @@ void savePerformanceToCSV(
             << "Coll_Min,Coll_Max,Coll_Avg,"
             << "Halo_Min,Halo_Max,Halo_Avg,"
             << "Stream_Min,Stream_Max,Stream_Avg,"
-            << "IO_Min,IO_Max,IO_Avg\n";
+            << "IO_Min,IO_Max,IO_Avg,"
+            << "Sim_Min,Sim_Max,Sim_Avg\n";
     }
     checkEmpty.close();
 
@@ -281,6 +284,7 @@ int main(int argc, char *argv[])
     // Get neighbours coordinates
     int north, south, west, east;
     // NOTE: direction 0 - X-axis, direction 1 - Y-axis
+    // (communicator, axis, shift amount, srcRank, destRank)
     MPI_Cart_shift(comm, 0, 1, &west, &east);
     MPI_Cart_shift(comm, 1, 1, &north, &south);
 
@@ -331,12 +335,17 @@ int main(int argc, char *argv[])
     tSection[Section::INITIALIZATION] = (t1 - t0);
 
     // SIMULATIONS
-    double loopStart = MPI_Wtime();
+
+    // Wait until all ranks have finished the initialization phase
+    // NOTE: this should reduce noise in the duration measurement of
+    // the simulation loop
+    MPI_Barrier(comm);
+    double simulationStart = MPI_Wtime();
     for (uint32_t t = 0; t < g_params.iterations; t++)
     {
         // COLLISION PHASE
         t0 = MPI_Wtime();
-        #pragma omp parallel for
+        #pragma omp parallel for schedule(dynamic, 16)
         for (uint32_t j = 1; j <= localGridY; j++)
         {
             for (uint32_t i = 1; i <= localGridX; i++)
@@ -431,9 +440,10 @@ int main(int argc, char *argv[])
 
         // STREAMING PHASE
         t0 = MPI_Wtime();
-        for (int i = 1; i <= localGridX; i++)
+        #pragma omp parallel for
+        for (int j = 1; j <= localGridY; j++)
         {
-            for (int j = 1; j <= localGridY; j++)
+            for (int i = 1; i <= localGridX; i++)
             {
                 Cell &dstCell = grid[j * stride + i];
 
@@ -501,12 +511,14 @@ int main(int argc, char *argv[])
             printProgress(t, g_params.iterations);
     }
 
-    // New line
-    if (rank == 0)
-        std::cout << std::endl;
+    // Wait until all processes finish their last iteration
+    MPI_Barrier(comm);
 
-    // Elaborate performance measurements
-    // TODO: move into a dedicated function
+    // Compute total duration of the simulation (local)
+    double simulationEnd = MPI_Wtime();
+    tSection[Section::SIMULATION] += (simulationEnd - simulationStart);
+
+    // Aggregate performance measurements
     double maxTimes[NUM_SECTIONS] = {0.0};
     double minTimes[NUM_SECTIONS] = {0.0};
     double sumTimes[NUM_SECTIONS] = {0.0};
@@ -522,7 +534,8 @@ int main(int argc, char *argv[])
             "Collision", 
             "Halo Exchange", 
             "Streaming", 
-            "Snapshot I/O"
+            "Snapshot I/O",
+            "Simulation"
         };
 
         std::printf("\n==================== PERFORMANCE REPORT ====================\n");
@@ -533,14 +546,12 @@ int main(int argc, char *argv[])
         {
             // Calculate the true average by dividing the sum by total MPI processes (size)
             double avgTime = sumTimes[i] / size;
-            
-            std::printf("%-16s | %12.5f | %12.5f | %12.5f\n", 
-                       labels[i], minTimes[i], maxTimes[i], avgTime);
+            std::printf("%-16s | %12.5f | %12.5f | %12.5f\n", labels[i], minTimes[i], maxTimes[i], avgTime);
         }
         std::printf("============================================================\n");
 
         // Save to CSV for later visualization
-        savePerformanceToCSV("lbm_perf_data.csv", size, g_params.gridX, g_params.gridY, g_params.iterations, minTimes, maxTimes, sumTimes);
+        savePerformanceToCSV("performance_data.csv", size, g_params.gridX, g_params.gridY, g_params.iterations, minTimes, maxTimes, sumTimes);
     }
 
     // Terminate MPI
